@@ -142,6 +142,11 @@ public final class ClientSession {
     private(set) var closed = false
     private var planning = false
     private var takeoverPending = false
+    /// A local Stop already cleared the recordings waiting for an answer.
+    /// The brain's Paused label for it may arrive late, after a new push
+    /// to talk has begun; it acknowledges that Stop and must not clear the
+    /// new recording.
+    private var stopAckPending = false
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
@@ -1215,7 +1220,12 @@ public final class ClientSession {
                     takeoverPending = false
                     halt(nack: nil)
                 }
-                if l.label == "Paused" { talk.clear() }  // Stop (or a spoken "stop"): the brain cancelled the transcription
+                if l.label == "Paused" {
+                    // Stop (or a spoken "stop"): the brain cancelled the transcription.
+                    // A Paused that answers a Stop this client already handled is not
+                    // a new stop: a push to talk began since then must survive it.
+                    if stopAckPending { stopAckPending = false } else { talk.clear() }
+                }
                 overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
                 events.label(l)
             }
@@ -1878,6 +1888,7 @@ public final class ClientSession {
             stopped = true
             overlay?.model.set(state: .paused, text: "Stopped")
             talk.clear()
+            stopAckPending = true
         }
     }
 
@@ -1885,6 +1896,7 @@ public final class ClientSession {
         stopped = true
         halt(nack: .escape)
         talk.clear()
+        stopAckPending = true
     }
 
     /// Cancel pending work, release held input, tell the brain.
