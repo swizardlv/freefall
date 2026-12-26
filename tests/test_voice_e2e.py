@@ -159,14 +159,14 @@ class Client:
         except ConnectionClosed:
             pass
 
-    async def speak(self, name):
+    async def speak(self, name, recording_id=None):
         from freefall.server.session import HEADER
 
         pcm = pcm24(name)
         step = int(24000 * 0.04) * 2
         for i in range(0, len(pcm), step):
             await self.ws.send(HEADER.pack(2, 0.1, i // step + 1) + pcm[i : i + step])
-        await self.send("input.audio.end")
+        await self.send("input.audio.end", **({"recording_id": recording_id} if recording_id else {}))
 
     async def wait(self, pred, timeout=8.0, start=0):
         async with asyncio.timeout(timeout):
@@ -424,6 +424,58 @@ def test_a_local_stop_while_already_paused_is_acknowledged_too(offline, whisper,
         await c.settle()
         assert sum(1 for e in c.events[mark:] if paused(e)) == 1
         assert planner.calls == [] and c.lines == []
+
+    wire(local("en"), body, monkeypatch)
+    assert offline == []
+
+
+def test_a_transcription_echoes_the_recording_id_it_was_given(offline, whisper, monkeypatch):  # noqa: F811
+    """session.created says the brain echoes recording ids; input.audio.end's
+    recording_id comes back on the task.updated the transcription starts, so
+    the app can settle that recording and not another (public #1731)."""
+    as_brain_host(monkeypatch, "macos")
+    whisper.text = RECORDED["en_open_type"]
+
+    async def body(c, created, planner):
+        assert created["recording_ids"] is True
+        mark = len(c.events)
+        await c.speak("en_open_type", recording_id="r7")
+        active = await c.wait(lambda e: e["type"] == "task.updated" and e["data"]["state"] == "active", start=mark)
+        assert active["data"]["recording_id"] == "r7"
+        await c.wait(finished, 10, mark)
+        await c.settle()
+        assert c.of("task.updated", mark)[0]["recording_id"] == "r7"
+        assert c.of("error") == []
+
+    wire(local("en"), body, monkeypatch)
+    assert offline == []
+
+
+def test_audio_errors_echo_the_recording_id_they_are_about(offline, whisper, monkeypatch):  # noqa: F811
+    """audio_empty, audio_busy, the overflow error and speech_fallback carry the
+    id of the recording each is about: the app takes that recording, never
+    the oldest one (public #1731)."""
+    as_brain_host(monkeypatch, "macos")
+
+    async def body(c, created, planner):
+        assert created["recording_ids"] is True
+        # A quick tap with no audio: audio_empty for r1.
+        mark = len(c.events)
+        await c.send("input.audio.end", recording_id="r1")
+        err = await c.wait(lambda e: e["type"] == "error", start=mark)
+        assert err["data"]["code"] == "audio_empty" and err["data"]["recording_id"] == "r1"
+        # A spoken request, then another released while the first is still transcribing: audio_busy for r3.
+        await c.speak("en_open_type", recording_id="r2")
+        await c.speak("en_stop", recording_id="r3")
+        busy = await c.wait(lambda e: e["type"] == "error" and e["data"]["code"] == "audio_busy")
+        assert busy["data"]["recording_id"] == "r3"
+        await c.wait(finished, 10)
+        await c.settle()
+        # No id (an older client): the error has none.
+        mark = len(c.events)
+        await c.send("input.audio.end")
+        err = await c.wait(lambda e: e["type"] == "error", start=mark)
+        assert err["data"]["code"] == "audio_empty" and "recording_id" not in err["data"]
 
     wire(local("en"), body, monkeypatch)
     assert offline == []

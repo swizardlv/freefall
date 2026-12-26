@@ -257,6 +257,113 @@ final class FakeRecognizer: OnDeviceRecognizer {
         #expect(r.heard == [PCMChunker.littleEndian([7, 8, 9])])
     }
 
+    // MARK: - Recording ids (the brain echoes them on task.updated and audio errors)
+
+    /// Records one push to talk and returns the id its input.audio.end carried.
+    func recordTalk(_ s: ClientSession, sent: () -> [Envelope], _ samples: [Int16]) -> String {
+        let before = sent().count
+        s.beginTalk()
+        s.sendAudio(PCMChunker.littleEndian(samples), seq: 1)
+        s.endAudio()
+        let env = sent()[before...].last { $0.type == EventType.inputAudioEnd }
+        return env?.data["recording_id"]?.string ?? ""
+    }
+
+    /// The brain announced it echoes recording ids (session.created.recording_ids).
+    func announceRecordingIDs(_ s: ClientSession) {
+        s.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: ["session": .string("s_1"), "brain": .string("freefall/0.2"),
+                                                                        "recording_ids": .bool(true)]))
+    }
+
+    func taskActive(_ s: ClientSession, id: String? = nil, task: Int = 1) {
+        var data: JSONValue = ["task_id": .number(Double(task)), "state": .string("active"), "title": .string("open safari")]
+        if let id { data = ["task_id": .number(Double(task)), "state": .string("active"), "title": .string("open safari"),
+                            "recording_id": .string(id)] }
+        s.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: data))
+    }
+
+    func audioErrorFor(_ s: ClientSession, _ id: String, code: String = "audio", fallback: Bool? = nil) {
+        var data: JSONValue = ["code": .string(code), "message": .string("Still transcribing, try again"),
+                               "recording_id": .string(id)]
+        if let fallback { data = ["code": .string("audio"), "message": .string("No key for OpenAI speech. See Settings."),
+                                  "speech_fallback": .bool(fallback), "recording_id": .string(id)] }
+        s.handle(Envelope(type: EventType.error, ts: 0, data: data))
+    }
+
+    @Test func aQueuedTalkSettledByItsOwnActiveTaskLeavesTheNextRecordingToItsOwnError() async throws {
+        let r = FakeRecognizer()
+        let (s, sent, _) = session(r)
+        announceRecordingIDs(s)
+        let idA = recordTalk(s, sent: sent, [100, -100, 200, 50])  // A starts task 1
+        taskActive(s, id: idA)
+        let idB = recordTalk(s, sent: sent, [7, 8, 9])  // B is transcribed while task 1 runs: queued, not active
+        s.handle(Envelope(type: EventType.taskUpdated, ts: 1, data: ["task_id": .number(2), "state": .string("queued"),
+                                                                   "title": .string("close the window")]))
+        let idC = recordTalk(s, sent: sent, [11, 12, 13])  // C's transcription fails
+        audioErrorFor(s, idC, fallback: true)
+        try await waitFor { !r.heard.isEmpty }
+        #expect(idA != idB && idB != idC)
+        #expect(r.heard == [PCMChunker.littleEndian([11, 12, 13])])  // C, not the queued B
+        // B's own active task later settles B, not C.
+        taskActive(s, id: idB, task: 2)
+        audioErrorFor(s, idC, fallback: true)
+        try await waitFor { r.heard.count == 2 }
+        #expect(r.heard.last == PCMChunker.littleEndian([11, 12, 13]))
+    }
+
+    @Test func anotherTasksActiveUpdateDoesNotDropAPendingRecording() async throws {
+        let r = FakeRecognizer()
+        let (s, sent, _) = session(r)
+        announceRecordingIDs(s)
+        let idA = recordTalk(s, sent: sent, [100, -100, 200, 50])  // A's transcription is still pending
+        // A typed request becomes active meanwhile: no recording id.
+        taskActive(s)
+        audioErrorFor(s, idA, fallback: true)
+        try await waitFor { !r.heard.isEmpty }
+        #expect(r.heard == [PCMChunker.littleEndian([100, -100, 200, 50])])
+    }
+
+    @Test func anOverflowErrorForAnotherRecordingLeavesThePendingOne() async throws {
+        let r = FakeRecognizer()
+        let (s, sent, _) = session(r)
+        announceRecordingIDs(s)
+        let idA = recordTalk(s, sent: sent, [100, -100, 200, 50])  // A pending
+        let idB = recordTalk(s, sent: sent, [1, 2, 3])  // B runs past the cap: its error is about B
+        s.handle(Envelope(type: EventType.error, ts: 0, data: ["code": .string("audio"),
+                                                               "message": .string("Over 120 s. Say it in parts."),
+                                                               "recording_id": .string(idB)]))
+        audioErrorFor(s, idA, fallback: true)  // then A's transcription fails
+        try await waitFor { !r.heard.isEmpty }
+        #expect(idA != idB)
+        #expect(r.heard == [PCMChunker.littleEndian([100, -100, 200, 50])])
+    }
+
+    @Test func aStopFromTheFrameGuardDropsWhatWaited() async throws {
+        let r = FakeRecognizer()
+        let (s, sent, _) = session(r)
+        announceRecordingIDs(s)
+        _ = recordTalk(s, sent: sent, [100, -100, 200, 50])  // A pending; the guard trips and the brain sends Paused
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": .string("Paused")]))
+        let idC = recordTalk(s, sent: sent, [11, 12, 13])
+        audioErrorFor(s, idC, fallback: true)
+        try await waitFor { !r.heard.isEmpty }
+        #expect(r.heard == [PCMChunker.littleEndian([11, 12, 13])])
+    }
+
+    @Test func aLateAudioErrorForAnOldRecordingIsIgnored() async throws {
+        let r = FakeRecognizer()
+        let (s, sent, _) = session(r)
+        announceRecordingIDs(s)
+        let idA = recordTalk(s, sent: sent, [100, -100, 200, 50])
+        taskActive(s, id: idA)  // A transcribed, settled
+        let idB = recordTalk(s, sent: sent, [7, 8, 9])
+        audioErrorFor(s, idA, fallback: true)  // a stale error about A: must not take B
+        #expect(r.heard.isEmpty)
+        audioErrorFor(s, idB, fallback: true)  // B's own error takes B
+        try await waitFor { !r.heard.isEmpty }
+        #expect(r.heard == [PCMChunker.littleEndian([7, 8, 9])])
+    }
+
     @Test func whenAppleCannotHearItTheBrainsMessageShows() async throws {
         let (s, sent, errors) = session(FakeRecognizer(result: .failure(OnDeviceSpeechError.nothingHeard)))
         talk(s)

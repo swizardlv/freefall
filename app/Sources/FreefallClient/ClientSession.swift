@@ -147,6 +147,10 @@ public final class ClientSession {
     /// to talk has begun; it acknowledges that Stop and must not clear the
     /// new recording.
     private var stopAckPending = false
+    /// The brain echoes recording ids on task.updated and audio errors (this
+    /// version). A brain that does not is matched by queue position, the way
+    /// earlier clients did, until it says otherwise.
+    private var legacyTalk = true
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
             (planning || busy || !executor.held.isEmpty)
@@ -465,6 +469,9 @@ public final class ClientSession {
             }
         }
         brainVerified = true
+        // A brain that echoes recording ids: match task.updated and audio
+        // errors to recordings by id. An older brain: by queue position.
+        legacyTalk = c.recording_ids != true
         if config.captureEnabled {
             startCapture()
         } else if config.blankFrames {
@@ -757,20 +764,17 @@ public final class ClientSession {
     /// fallback; a new push to talk starts a new recording with its own id.
     /// The microphone's thread appends to the live buffer while the main
     /// thread starts, ends and takes: one lock.
-    /// Recordings already sent to the brain wait in order for its answer:
-    /// transcription is one at a time, so a later push to talk that was
-    /// refused as busy must not take the place of the one it did not hear.
-    /// A recording is answered when its transcription starts a task (an
-    /// `active` task.updated) or when an audio error answers it. Labels are
-    /// not a settlement signal: Thinking comes after the active task, Working
-    /// is per command, and both can arrive while a newer recording is being
-    /// released — settling on them dropped recordings that had not been
-    /// transcribed yet. A task finishing is not a sign either.
-    /// Records are tracked by id, not by their samples: two recordings can
-    /// hold the same bytes and are still different recordings.
+    ///
+    /// The id goes to the brain in `input.audio.end`; the brain echoes it on
+    /// the `task.updated` a transcription starts and on audio errors about
+    /// that recording. Events are matched by that id only: the position in
+    /// the queue decides nothing (a task started by typing, a queued task, an
+    /// overflow error for another recording — none of them can settle or take
+    /// the wrong recording). Events from a brain that does not echo the id
+    /// (older brains) are matched by position, as before.
     final class TalkAudio: @unchecked Sendable {
         struct Record {
-            let id: Int
+            let id: String
             let data: Data
         }
 
@@ -778,21 +782,33 @@ public final class ClientSession {
         private var pcm = Data()
         private var keeping = false
         private var nextID = 0
-        private var liveID: Int?
+        private var liveID: String?
         private var waiting: [Record] = []
 
-        func begin(keeping on: Bool) {
+        /// Starts a new recording: a fresh id, an empty live buffer.
+        /// Returns the id, the one `input.audio.end` sends for it.
+        @discardableResult
+        func begin(keeping on: Bool) -> String {
             lock.withLock {
                 nextID += 1
-                liveID = nextID
+                let id = "r\(nextID)"
+                liveID = id
                 pcm = Data()
                 keeping = on
+                return id
             }
         }
-        func end() {
+        /// The recording is released: queued under its id for the brain's answer.
+        @discardableResult
+        func end() -> String? {
             lock.withLock {
-                if keeping, let id = liveID { waiting.append(Record(id: id, data: pcm)) }
+                guard keeping, let id = liveID else {
+                    keeping = false
+                    return nil
+                }
+                waiting.append(Record(id: id, data: pcm))
                 keeping = false
+                return id
             }
         }
         func keep(_ chunk: Data) {
@@ -800,8 +816,21 @@ public final class ClientSession {
                 if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
             }
         }
-        /// The oldest recording the brain has not answered yet, removed. The
-        /// only one a transcription error can be about.
+        /// The recording with this id, removed: the only one a transcription
+        /// error or the task its transcription started can be about. A
+        /// recording the brain never saw (no longer queued) gives nothing.
+        func take(_ id: String) -> Data {
+            lock.withLock {
+                guard let index = waiting.firstIndex(where: { $0.id == id }) else { return Data() }
+                let recording = waiting.remove(at: index)
+                if liveID == recording.id {
+                    pcm = Data()
+                    liveID = nil
+                }
+                return recording.data
+            }
+        }
+        /// The oldest recording, for a brain that does not echo recording ids.
         func takeOldest() -> Data {
             lock.withLock {
                 guard !waiting.isEmpty else { return Data() }
@@ -813,22 +842,15 @@ public final class ClientSession {
                 return recording.data
             }
         }
+        /// A task started by a transcription: the recording with this id was
+        /// transcribed and needs no fallback. An id not queued (already taken,
+        /// or unknown) changes nothing.
+        func settle(_ id: String) { _ = take(id) }
+        /// The oldest recording was transcribed (a brain that echoes no ids).
+        func settleOldest() { _ = takeOldest() }
         /// The newest recording was refused before transcription (busy or
         /// empty): it must not be offered to the on-device fallback.
         func dropNewest() { lock.withLock { if !waiting.isEmpty { waiting.removeLast() } } }
-        /// The oldest recording was transcribed: the task its text started
-        /// is now active. One active task.updated per transcription: another
-        /// event of the same transcription (its labels) settles nothing.
-        func settleOldest() {
-            lock.withLock {
-                guard !waiting.isEmpty else { return }
-                let recording = waiting.removeFirst()
-                if liveID == recording.id {
-                    pcm = Data()
-                    liveID = nil
-                }
-            }
-        }
         /// The user stopped: the brain cancels the transcription it was running
         /// and drops any audio, so none of the recordings waiting for an
         /// answer will get one. A new push to talk starts a new queue.
@@ -841,12 +863,26 @@ public final class ClientSession {
             }
         }
         var copy: Data { lock.withLock { pcm } }
+        /// Ids of the recordings waiting for the brain's answer (tests).
+        var pending: [String] { lock.withLock { waiting.map(\.id) } }
     }
 
     let talk = TalkAudio()
     /// The kept recording (tests).
     var talkPCM: Data { talk.copy }
     var saidOnDeviceNotice = false
+
+    /// The recording an audio error is about: the one with the id the brain
+    /// echoed (`recording_id`), or the oldest when the brain echoes no id.
+    func talkRecording(_ e: ErrorEvent) -> Data? {
+        if let id = e.recording_id {
+            let pcm = talk.take(id)
+            return pcm.isEmpty ? nil : pcm
+        }
+        guard legacyTalk else { return nil }
+        let pcm = talk.takeOldest()
+        return pcm.isEmpty ? nil : pcm
+    }
 
     /// The brain could not transcribe this recording (`speech_fallback`):
     /// Apple's on-device speech tries the copy kept on this Mac. The text goes
@@ -882,7 +918,8 @@ public final class ClientSession {
         send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
     }
 
-    /// Push to talk pressed (not Live, which streams continuously).
+    /// Push to talk pressed (not Live, which streams continuously). The new
+    /// recording gets an id of its own, sent with `input.audio.end` below.
     public func beginTalk() {
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
@@ -890,10 +927,16 @@ public final class ClientSession {
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
+    /// The recording's id goes too: the brain echoes it on the task the
+    /// transcription starts and on any audio error about this recording.
     public func endAudio() {
-        talk.end()
+        let id = talk.end()
         let p = Displays.pointer
-        send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
+        var fields: [String: JSONValue] = [
+            "pointer": ["x": .number(Double(p.x).rounded()), "y": .number(Double(p.y).rounded())]
+        ]
+        if let id { fields["recording_id"] = .string(id) }
+        send(EventType.inputAudioEnd, JSONValue.object(fields))
     }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
@@ -1306,7 +1349,17 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
-                    talk.settleOldest()
+                    // The task this recording's transcription started: settle
+                    // that recording only. A task another source started
+                    // (typed, a list item, a routine) settles nothing: a brain
+                    // that echoes recording ids leaves recording_id absent on
+                    // it, and legacyTalk is already false by then.
+                    if let id = t.recording_id {
+                        legacyTalk = false
+                        talk.settle(id)
+                    } else if legacyTalk {
+                        talk.settleOldest()
+                    }
                     stopAckPending = false  // an active task: any earlier Stop acknowledgement is stale
                 }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
@@ -1337,16 +1390,19 @@ public final class ClientSession {
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
+                if e.recording_id != nil { legacyTalk = false }
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
-                    let pcm = talk.takeOldest()
+                    let pcm = talkRecording(e) ?? Data()
                     if !pcm.isEmpty {
                         Task { await self.transcribeOnDevice(pcm, after: e) }
                         return
                     }
                 } else if e.code == "audio_busy" || e.code == "audio_empty" {
-                    talk.dropNewest()  // refused, never the fallback's recording
+                    if let id = e.recording_id { talk.settle(id) } else if legacyTalk { talk.dropNewest() }
                 } else if e.code == "audio" || e.code == "missing_key" {
-                    talk.takeOldest()  // answered: this recording will not need the fallback
+                    // Answered (no speech heard, over the cap, no key): this
+                    // recording will not ask for the fallback.
+                    if let id = e.recording_id { talk.settle(id) } else if legacyTalk { talk.settleOldest() }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
