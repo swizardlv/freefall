@@ -317,6 +317,24 @@ final class FakeRecognizer: OnDeviceRecognizer {
         #expect(r.heard == [b])
     }
 
+    @Test func aReleaseBetweenTheActiveTaskAndTheThinkingLabelKeepsTheNewRecording() async throws {
+        let r = FakeRecognizer()
+        let (s, _, _) = session(r)
+        let b = PCMChunker.littleEndian([7, 8, 9])
+        talk(s)  // A
+        // B begins while A is being transcribed and is released after A's active task
+        // but before the Thinking label that belongs to the same transcription.
+        s.beginTalk()
+        s.sendAudio(b, seq: 3)
+        s.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: ["task_id": .number(1), "state": .string("active"),
+                                                                      "title": .string("open safari")]))
+        s.endAudio()  // B is released between A's two updates
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": .string("Thinking")]))
+        audioError(s, fallback: true)  // B's transcription asks for the fallback
+        try await waitFor { !r.heard.isEmpty }
+        #expect(r.heard == [b])
+    }
+
     @Test func withoutTheBrainsFlagNothingIsTranscribedHere() {
         let r = FakeRecognizer()
         let (s, sent, errors) = session(r)

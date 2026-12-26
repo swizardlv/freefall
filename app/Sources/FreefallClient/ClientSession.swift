@@ -761,10 +761,11 @@ public final class ClientSession {
     /// transcription is one at a time, so a later push to talk that was
     /// refused as busy must not take the place of the one it did not hear.
     /// A recording is answered when its transcription starts a task (an
-    /// active task.updated, or the Thinking label just before the planner
-    /// runs) or when an audio error answers it. A task finishing is not a
-    /// sign that a newer recording was transcribed: it may have been
-    /// released while that task was still running.
+    /// `active` task.updated) or when an audio error answers it. Labels are
+    /// not a settlement signal: Thinking comes after the active task, Working
+    /// is per command, and both can arrive while a newer recording is being
+    /// released — settling on them dropped recordings that had not been
+    /// transcribed yet. A task finishing is not a sign either.
     /// Records are tracked by id, not by their samples: two recordings can
     /// hold the same bytes and are still different recordings.
     final class TalkAudio: @unchecked Sendable {
@@ -779,10 +780,6 @@ public final class ClientSession {
         private var nextID = 0
         private var liveID: Int?
         private var waiting: [Record] = []
-        /// A transcription success may settle one recording. It is re-armed
-        /// when a recording is released; the active task and the Thinking
-        /// label of one transcription settle the same recording once.
-        private var settleArmed = false
 
         func begin(keeping on: Bool) {
             lock.withLock {
@@ -794,10 +791,7 @@ public final class ClientSession {
         }
         func end() {
             lock.withLock {
-                if keeping, let id = liveID {
-                    waiting.append(Record(id: id, data: pcm))
-                    settleArmed = true
-                }
+                if keeping, let id = liveID { waiting.append(Record(id: id, data: pcm)) }
                 keeping = false
             }
         }
@@ -812,7 +806,6 @@ public final class ClientSession {
             lock.withLock {
                 guard !waiting.isEmpty else { return Data() }
                 let recording = waiting.removeFirst()
-                settleArmed = false
                 if liveID == recording.id {
                     pcm = Data()
                     liveID = nil
@@ -823,14 +816,13 @@ public final class ClientSession {
         /// The newest recording was refused before transcription (busy or
         /// empty): it must not be offered to the on-device fallback.
         func dropNewest() { lock.withLock { if !waiting.isEmpty { waiting.removeLast() } } }
-        /// The oldest recording was transcribed: the task its text started is
-        /// now active. Only the first such sign for a released recording
-        /// settles; the rest of that transcription's events leave the queue.
+        /// The oldest recording was transcribed: the task its text started
+        /// is now active. One active task.updated per transcription: another
+        /// event of the same transcription (its labels) settles nothing.
         func settleOldest() {
             lock.withLock {
-                guard settleArmed, !waiting.isEmpty else { return }
+                guard !waiting.isEmpty else { return }
                 let recording = waiting.removeFirst()
-                settleArmed = false
                 if liveID == recording.id {
                     pcm = Data()
                     liveID = nil
@@ -846,7 +838,6 @@ public final class ClientSession {
                 pcm = Data()
                 liveID = nil
                 keeping = false
-                settleArmed = false
             }
         }
         var copy: Data { lock.withLock { pcm } }
@@ -1258,14 +1249,9 @@ public final class ClientSession {
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
-                // The planner starting is the sign that a transcription
-                // succeeded and was handed over; a task ending is not.
-                if l.label == "Thinking" || l.label == "Working" {
-                    talk.settleOldest()
-                    // The brain has left Paused and is acting again: a Stop
-                    // acknowledgement that never came will never come.
-                    stopAckPending = false
-                }
+                // The brain has left Paused and is acting again: a Stop
+                // acknowledgement that never came will never come.
+                if l.label == "Thinking" || l.label == "Working" { stopAckPending = false }
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
