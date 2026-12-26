@@ -487,14 +487,14 @@ def test_audio_errors_echo_the_recording_id_they_are_about(offline, whisper, mon
         def failing(spec, cfg):
             raise OSError("speech model unavailable")
 
-        monkeypatch.setattr("freefall.server.session.make_stt", failing)
-        monkeypatch.setattr(local_speech, "downloaded", lambda exclude="": None)
-        mark = len(c.events)
-        await c.speak("en_open_type", recording_id="r5")
-        err = await c.wait(lambda e: e["type"] == "error", start=mark)
-        assert err["data"]["code"] == "audio" and err["data"]["speech_fallback"] is True
-        assert err["data"]["recording_id"] == "r5"
-        monkeypatch.undo()
+        with monkeypatch.context() as m:
+            m.setattr("freefall.server.session.make_stt", failing)
+            m.setattr(local_speech, "downloaded", lambda exclude="": None)
+            mark = len(c.events)
+            await c.speak("en_open_type", recording_id="r5")
+            err = await c.wait(lambda e: e["type"] == "error", start=mark)
+            assert err["data"]["code"] == "audio" and err["data"]["speech_fallback"] is True
+            assert err["data"]["recording_id"] == "r5"
         # More audio than the cap allows: the overflow error for r6.
         mark = len(c.events)
         chunk = b"\x00\x10\x00\xf0" * 12000  # 1 s at 24 kHz
