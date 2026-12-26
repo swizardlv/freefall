@@ -452,12 +452,14 @@ def test_a_transcription_echoes_the_recording_id_it_was_given(offline, whisper, 
 
 
 def test_audio_errors_echo_the_recording_id_they_are_about(offline, whisper, monkeypatch):  # noqa: F811
-    """audio_empty, audio_busy, the overflow error and speech_fallback carry the
-    id of the recording each is about: the app takes that recording, never
-    the oldest one (public #1731)."""
+    """audio_empty, audio_busy, the overflow error, "No speech heard" and
+    speech_fallback carry the id of the recording each is about: the app
+    takes that recording, never the oldest one (public #1731)."""
     as_brain_host(monkeypatch, "macos")
 
     async def body(c, created, planner):
+        from freefall.server.session import HEADER
+
         assert created["recording_ids"] is True
         # A quick tap with no audio: audio_empty for r1.
         mark = len(c.events)
@@ -470,6 +472,39 @@ def test_audio_errors_echo_the_recording_id_they_are_about(offline, whisper, mon
         busy = await c.wait(lambda e: e["type"] == "error" and e["data"]["code"] == "audio_busy")
         assert busy["data"]["recording_id"] == "r3"
         await c.wait(finished, 10)
+        await c.settle()
+        # Silence is not transcribed: "No speech heard" for r4.
+        whisper.text = RECORDED["silence"]
+        mark = len(c.events)
+        await c.speak("silence", recording_id="r4")
+        err = await c.wait(lambda e: e["type"] == "error", start=mark)
+        assert err["data"]["code"] == "audio" and err["data"]["message"] == "No speech heard"
+        assert err["data"]["recording_id"] == "r4"
+        # Speech that cannot be transcribed (the configured speech model and no
+        # downloaded one): speech_fallback for r5.
+        from freefall.audio import local_speech
+
+        def failing(spec, cfg):
+            raise OSError("speech model unavailable")
+
+        monkeypatch.setattr("freefall.server.session.make_stt", failing)
+        monkeypatch.setattr(local_speech, "downloaded", lambda exclude="": None)
+        mark = len(c.events)
+        await c.speak("en_open_type", recording_id="r5")
+        err = await c.wait(lambda e: e["type"] == "error", start=mark)
+        assert err["data"]["code"] == "audio" and err["data"]["speech_fallback"] is True
+        assert err["data"]["recording_id"] == "r5"
+        monkeypatch.undo()
+        # More audio than the cap allows: the overflow error for r6.
+        mark = len(c.events)
+        chunk = b"\x00\x10\x00\xf0" * 12000  # 1 s at 24 kHz
+        for i in range(121):
+            await c.ws.send(HEADER.pack(2, 0.1, i + 1) + chunk)
+        await c.send("input.audio.end", recording_id="r6")
+        err = await c.wait(
+            lambda e: e["type"] == "error" and e["data"].get("message", "").startswith("Over"), start=mark
+        )
+        assert err["data"]["recording_id"] == "r6"
         await c.settle()
         # No id (an older client): the error has none.
         mark = len(c.events)

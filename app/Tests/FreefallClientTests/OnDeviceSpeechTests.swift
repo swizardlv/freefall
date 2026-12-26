@@ -304,11 +304,15 @@ final class FakeRecognizer: OnDeviceRecognizer {
         try await waitFor { !r.heard.isEmpty }
         #expect(idA != idB && idB != idC)
         #expect(r.heard == [PCMChunker.littleEndian([11, 12, 13])])  // C, not the queued B
-        // B's own active task later settles B, not C.
+        // B is still waiting for its own transcription to start a task.
+        #expect(s.talk.pending == [idB])
+        // B's own active task later settles B, and nothing else is left.
         taskActive(s, id: idB, task: 2)
+        #expect(s.talk.pending.isEmpty)
+        // C was already taken for its error: another error for it changes nothing.
         audioErrorFor(s, idC, fallback: true)
-        try await waitFor { r.heard.count == 2 }
-        #expect(r.heard.last == PCMChunker.littleEndian([11, 12, 13]))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(r.heard.count == 1)
     }
 
     @Test func anotherTasksActiveUpdateDoesNotDropAPendingRecording() async throws {
